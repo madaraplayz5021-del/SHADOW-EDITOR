@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod media;
 use eframe::egui::{self, pos2, vec2, Color32, Key, Rect, Sense};
-use media::{probe, tool, Clip};
+use media::{probe, tool, video_graph, work_dir, Clip};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -25,6 +25,9 @@ struct App {
     export: Option<Child>, show_export: bool,
 }
 
+const STICKERS: [&str; 8] = ["😀", "😂", "😍", "🔥", "⭐", "❤", "👍", "🎉"];
+const TRANSITIONS: [&str; 10] = ["", "fade", "fadeblack", "fadewhite", "wipeleft", "slideleft", "slideup", "circleopen", "dissolve", "pixelize"];
+const ANIMS: [&str; 3] = ["None", "Fade in", "Slide up"];
 const RATIOS: [(&str, u32, u32); 3] = [("16:9", 16, 9), ("9:16", 9, 16), ("1:1", 1, 1)];
 
 impl App {
@@ -52,8 +55,8 @@ impl App {
         let (w, h) = self.size(360);
         let mut cmd = tool("ffmpeg");
         cmd.args(["-v", "error"]);
-        self.clips[i].input(&mut cmd, offset);
-        cmd.args(["-an", "-vf", &self.clips[i].video_filter(w, h, FPS, offset), "-pix_fmt", "rgb24", "-f", "rawvideo"]);
+        let graph = video_graph(&mut cmd, &self.clips, i, &mut 0, (w, h), FPS, offset);
+        cmd.args(["-filter_complex", graph.trim_end_matches(';'), "-map", &format!("[v{i}]"), "-an", "-pix_fmt", "rgb24", "-f", "rawvideo"]);
         cmd.stdout(Stdio::piped());
         cmd
     }
@@ -171,14 +174,18 @@ impl App {
         let mut cmd = tool("ffmpeg");
         cmd.args(["-y", "-v", "error"]);
         let (mut graph, mut joined) = (String::new(), String::new());
+        let mut next = 0;
         for (i, c) in self.clips.iter().enumerate() {
-            c.input(&mut cmd, 0.0);
-            if !self.audio_only {
-                graph += &format!("[{i}:v]{}[v{i}];", c.video_filter(w, h, self.fps, 0.0));
+            let main = next;
+            if self.audio_only {
+                c.input(&mut cmd, 0.0);
+                next += 1;
+            } else {
+                graph += &video_graph(&mut cmd, &self.clips, i, &mut next, (w, h), self.fps, 0.0);
                 joined += &format!("[v{i}]");
             }
             if c.has_audio && !c.image {
-                graph += &format!("[{i}:a]asetpts=PTS-STARTPTS,atempo={},volume={},aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={}[a{i}];", c.speed, c.volume, c.len());
+                graph += &format!("[{main}:a]asetpts=PTS-STARTPTS,atempo={},volume={},aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={}[a{i}];", c.speed, c.volume, c.len());
             } else {
                 graph += &format!("anullsrc=r=48000:cl=stereo,atrim=duration={}[a{i}];", c.len());
             }
@@ -246,7 +253,7 @@ impl eframe::App for App {
                     let r = Rect::from_min_size(pos2(x, top + 20.0), vec2(c.len() * px - 2.0, 60.0));
                     let on = self.sel == Some(i);
                     paint.rect_filled(r, 4.0, if on { Color32::from_rgb(130, 100, 220) } else { Color32::from_rgb(70, 60, 110) });
-                    paint.with_clip_rect(r).text(r.left_top() + vec2(5.0, 5.0), egui::Align2::LEFT_TOP, c.name(), egui::FontId::proportional(12.0), Color32::WHITE);
+                    paint.with_clip_rect(r).text(r.left_top() + vec2(5.0, 5.0), egui::Align2::LEFT_TOP, format!("{}{}", if c.transition.is_empty() { "" } else { "◆ " }, c.name()), egui::FontId::proportional(12.0), Color32::WHITE);
                     x += c.len() * px;
                 }
                 paint.vline(left + self.t * px, res.rect.y_range(), (2.0, Color32::WHITE));
@@ -267,7 +274,7 @@ impl eframe::App for App {
             });
             if let Some(c) = add { self.snapshot(); self.clips.push(c); }
         });
-        egui::SidePanel::right("inspector").default_width(240.0).show(ctx, |ui| {
+        egui::SidePanel::right("inspector").default_width(260.0).show(ctx, |ui| { egui::ScrollArea::vertical().show(ui, |ui| {
             let Some(i) = self.sel.filter(|&i| i < self.clips.len()) else {
                 ui.heading("Project");
                 for (n, r) in RATIOS.iter().enumerate() {
@@ -293,13 +300,42 @@ impl eframe::App for App {
                 started |= r.drag_started();
             }
             c.end = c.end.max(c.start + 0.1);
+            let mut track = |r: egui::Response| { changed |= r.changed(); started |= r.drag_started(); };
+            for (label, heading, is_title) in [(&mut c.title, "Title", true), (&mut c.sticker, "Sticker", false)] {
+                ui.separator();
+                ui.strong(heading);
+                if is_title {
+                    track(ui.text_edit_singleline(&mut label.text));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for e in std::iter::once("").chain(STICKERS) {
+                            track(ui.selectable_value(&mut label.text, e.to_string(), if e.is_empty() { "None" } else { e }));
+                        }
+                    });
+                }
+                track(ui.color_edit_button_srgb(&mut label.color));
+                for (v, range, name) in [(&mut label.x, 0.0..=1.0, "X"), (&mut label.y, 0.0..=1.0, "Y"), (&mut label.size, 0.03..=0.5, "Size")] {
+                    track(ui.add(egui::Slider::new(v, range).text(name)));
+                }
+                ui.horizontal(|ui| {
+                    for (n, name) in ANIMS.iter().enumerate() { track(ui.selectable_value(&mut label.anim, n as u8, *name)); }
+                });
+            }
+            if i > 0 {
+                ui.separator();
+                ui.strong("Transition from previous clip");
+                ui.horizontal_wrapped(|ui| {
+                    for t in TRANSITIONS { track(ui.selectable_value(&mut c.transition, t.to_string(), if t.is_empty() { "none" } else { t })); }
+                });
+                track(ui.add(egui::Slider::new(&mut c.trans_len, 0.2..=2.0).text("Seconds")));
+            }
             if started || (changed && !ctx.input(|i| i.pointer.any_down())) {
                 let mut old = self.clips.clone();
                 old[i] = before;
                 self.undo.push(old);
             }
             if changed { self.player = None; self.dirty = true; }
-        });
+        }); });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button(if self.player.is_some() { "Pause" } else { "Play" }).clicked() {
@@ -338,6 +374,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result<()> {
+    let fonts = egui::FontDefinitions::default().font_data;
+    for (name, file) in [("Ubuntu-Light", "ui.ttf"), ("NotoEmoji-Regular", "emoji.ttf")] {
+        if let Some(f) = fonts.get(name) { let _ = std::fs::write(work_dir().join(file), &f.font); }
+    }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 700.0]), ..Default::default() };
     eframe::run_native("Shadow Editor", options, Box::new(|_| Box::new(App { res: 720, fps: 30, mbps: 6, ..Default::default() })))
 }

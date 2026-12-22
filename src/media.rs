@@ -17,6 +17,38 @@ pub struct Clip {
     pub contrast: f32,
     pub saturation: f32,
     pub fade: f32,
+    #[serde(default)] pub title: Label,
+    #[serde(default)] pub sticker: Label,
+    #[serde(default)] pub transition: String,
+    #[serde(default)] pub trans_len: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Label { pub text: String, pub x: f32, pub y: f32, pub size: f32, pub color: [u8; 3], pub anim: u8 }
+impl Default for Label {
+    fn default() -> Self { Label { text: String::new(), x: 0.5, y: 0.8, size: 0.09, color: [255; 3], anim: 0 } }
+}
+impl Label {
+    fn filter(&self, font: &str, h: u32) -> String {
+        if self.text.is_empty() { return String::new(); }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&self.text, &mut hash);
+        let file = format!("t{:x}.txt", std::hash::Hasher::finish(&hash));
+        let _ = std::fs::write(work_dir().join(&file), &self.text);
+        let [r, g, b] = self.color;
+        let extra = match self.anim { 1 => ":alpha='min(1,t/0.6)'", _ => "" };
+        let slide = if self.anim == 2 { "+h*0.2*max(0,1-t/0.6)" } else { "" };
+        format!(",drawtext=fontfile={font}:textfile={file}:expansion=none:fontsize={}:fontcolor=0x{r:02x}{g:02x}{b:02x}:borderw=2:x=w*{}-tw/2:y='h*{}-th/2{slide}'{extra}",
+            (self.size * h as f32) as u32, self.x, self.y)
+    }
+}
+
+/// FFmpeg runs here, so font and text files need no path escaping.
+pub fn work_dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join("shadow-editor");
+    let _ = std::fs::create_dir_all(&d);
+    d
 }
 
 impl Clip {
@@ -33,7 +65,8 @@ impl Clip {
         let mut f = format!(
             "setpts=(PTS-STARTPTS)/{sp}+{offset}/TB,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,\
              scale=trunc(iw*{z}/2)*2:trunc(ih*{z}/2)*2,pad=max(iw\\,{w}):max(ih\\,{h}):(ow-iw)/2:(oh-ih)/2,crop={w}:{h},\
-             eq=brightness={b}:contrast={c}:saturation={s},format=rgb24,colorchannelmixer=rr={o}:gg={o}:bb={o}",
+             eq=brightness={b}:contrast={c}:saturation={s},format=rgb24,colorchannelmixer=rr={o}:gg={o}:bb={o}{title}{sticker}",
+            title = self.title.filter("ui.ttf", h), sticker = self.sticker.filter("emoji.ttf", h),
             sp = self.speed, z = self.scale, b = self.brightness, c = self.contrast, s = self.saturation, o = self.opacity);
         if self.fade > 0.0 {
             f += &format!(",fade=t=in:st=0:d={d},fade=t=out:st={out}:d={d}", d = self.fade, out = (self.len() - self.fade).max(0.0));
@@ -50,7 +83,31 @@ pub fn tool(name: &str) -> Command {
     let mut cmd = local.map_or_else(|| Command::new(name), Command::new);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    cmd.current_dir(work_dir());
     cmd
+}
+
+/// Adds the inputs for clip `i` and returns a graph ending in [v{i}].
+/// A transition blends from the previous clip's last frame, so timing and audio stay put.
+pub fn video_graph(cmd: &mut Command, clips: &[Clip], i: usize, next: &mut usize, (w, h): (u32, u32), fps: u32, offset: f32) -> String {
+    let c = &clips[i];
+    let d = c.trans_len.min(c.len());
+    let n = *next;
+    if i == 0 || c.transition.is_empty() || offset >= d {
+        c.input(cmd, offset);
+        *next += 1;
+        return format!("[{n}:v]{}[v{i}];", c.video_filter(w, h, fps, offset));
+    }
+    c.input(cmd, 0.0);
+    let mut p = clips[i - 1].clone();
+    p.fade = 0.0;
+    p.title.anim = 0;
+    p.sticker.anim = 0;
+    p.start = (p.end - 0.1 * p.speed).max(p.start);
+    p.input(cmd, 0.0);
+    *next += 2;
+    format!("[{n}:v]{}[m{i}];[{}:v]{},tpad=stop_mode=clone:stop_duration={d},trim=duration={d},fps={fps}[p{i}];[p{i}][m{i}]xfade=transition={}:duration={d}:offset=0,trim=start={offset},setpts=PTS-STARTPTS[v{i}];",
+        c.video_filter(w, h, fps, 0.0), n + 1, p.video_filter(w, h, fps, 0.0), c.transition)
 }
 
 pub fn probe(path: &str) -> Option<Clip> {
@@ -68,5 +125,7 @@ pub fn probe(path: &str) -> Option<Clip> {
         path: path.into(), image, has_audio: text.contains("codec_type=audio"),
         source_len: if image { 3600.0 } else { dur }, start: 0.0, end: dur, speed: 1.0, volume: 1.0,
         scale: 1.0, opacity: 1.0, brightness: 0.0, contrast: 1.0, saturation: 1.0, fade: 0.0,
+        title: Label::default(), sticker: Label { y: 0.3, size: 0.2, color: [255, 210, 60], ..Label::default() },
+        transition: String::new(), trans_len: 0.8,
     })
 }
